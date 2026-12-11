@@ -1,0 +1,103 @@
+# Python bytecode & test/lint caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+
+# Python packaging & build outputs
+build/
+dist/
+wheels/
+*.egg-info/
+*.egg
+.eggs/
+pip-wheel-metadata/
+
+# Virtual environments & local env secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Editors, AI assistants, and OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.claude/
+.cursor/
+.gemini/
+.agent/
+.antigravity/
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Downloaded datasets, model weights, and experiment caches
+results/cache_gpt2/
+results/data_cache/
+results/*_partial.json
+results/tmp/
+data/
+checkpoints/
+wandb/
+runs/
+lightning_logs/
+.cache/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+*.h5
+*.npy
+*.npz
+
+# Temporary & backup files
+*.tmp
+*.bak
+*.orig
+
+# Lean 4 build products (keep lakefile.toml, lean-toolchain, lake-manifest.json)
+.lake/
+lean/.lake/
+*.olean
+*.ilean
+*.trace
+
+# LaTeX intermediate build products (keep main.tex, references.bib, main.pdf, figures/)
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.log
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex*
+*.toc
+*.vrb
+missfont.log
+texput.log

@@ -1,0 +1,377 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+\setlength{\columnsep}{0.26in}
+\setlength{\parskip}{2pt}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{corollary}[theorem]{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Sph}{\mathbb{S}}
+\newcommand{\Pdead}{\mathcal{P}_{\mathrm{dead}}}
+\newcommand{\ReLU}{\mathrm{ReLU}}
+\newcommand{\JumpReLU}{\mathrm{JumpReLU}}
+\newcommand{\TopK}{\mathrm{TopK}}
+\newcommand{\BatchTopK}{\mathrm{BatchTopK}}
+\newcommand{\stopgrad}{\mathrm{stopgrad}}
+
+\title{\textbf{Nobody Needs Dead Data (But Many Models Have It)}}
+\author{\textbf{Alan Oursland}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Every practitioner knows that $\nabla \ReLU(z) = 0$ when $z < 0$, and modern training pipelines routinely monitor pre-activation matrices $Z \in \R^{N \times K}$ for \emph{Dead Neurons}---columns $k$ where $\max_i Z_{ik} \le 0$. Yet existing diagnostics and resurrection mechanisms (\texttt{Ghost Grads}, \texttt{AuxK}, dead-latent resampling) audit $Z$ exclusively along its columns while leaving its transpose dual---rows $i$ where $\max_k Z_{ik} \le 0$---\emph{unmonitored}. We call such inputs \textbf{Dead Data}: samples trapped inside the convex \textbf{Blind Polytope} $\Pdead(W, b) = \bigcap_{k=1}^K \{x : w_k^\top x + b_k \le 0\}$. Using high-dimensional spherical-cap concentration, we prove that a thresholded layer on $\Sph^{D-1}$ can exhibit \textbf{0\% Dead Neurons} while $>99.9\%$ of the sphere lies inside $\Pdead(W, b)$ (e.g., at $D=768, K=32{,}768$ once sparsity bias reaches $-b_k > 0.17$). Any interior sample $x_i \in \mathrm{int}(\Pdead)$ transmits \emph{exact zero Fr\'echet derivative} to all encoder and linear decoder weights despite arbitrarily high task loss, and forces residual FFN blocks to collapse locally to the identity map. We formalize all structural theorems in \textbf{Lean~4} with zero \texttt{sorry} axioms and derive two cures: (i)~\emph{architectural row conservation} (\texttt{Softmax}/\texttt{LogSumExp} implicit-EM responsibilities and per-token \texttt{TopK}), which enforces $\Pdead = \emptyset$ identically, and (ii)~\textbf{Dead-Row Hinge}, a one-line loss-weighted rescue that contributes exact zero value and gradient on active rows while pulling the single nearest polytope facet across stranded inputs. Empirically, healthy $L_1$-\texttt{ReLU} Sparse Autoencoders on GPT-2 Small ($<1.3\%$ Dead Latents) silence \textbf{5.1\%--30.8\%} of tokens at $8\times$ expansion and \textbf{51.0\%} at $32\times$---silencing up to \textbf{78.8\%} of rarest-quartile tokens. Adding \texttt{Dead-Row Hinge} cuts Dead Tokens by $4.8\times$--$17.0\times$ and lowers rare-token spliced GPT-2 KL by $0.67$~nats at sparser $L_0$, unfreezes $1\%$ minority recall from $0\%$ to $74.4\%$ in supervised MLPs/ConvNets, and pairs with a 500k-token audit of pretrained \texttt{OPT} FFNs ($40.6\%$ Dead Neurons, $0\%$ Dead Tokens) to complete the empirical row--column collapse duality.
+\end{abstract}
+
+\section{Introduction}
+
+That a rectified linear unit has zero derivative on its negative half-line is the most elementary fact in deep learning. What is \emph{not} elementary---and has gone systematically unmeasured across modern interpretability and supervised learning pipelines---is that pre-activation collapse in a thresholded linear layer $Z \in \R^{N \times K}$, $Z_{ik} = w_k^\top x_i + b_k$, possesses two matrix-transpose dual modes, only one of which is monitored in practice (Table~\ref{tab:duality}).
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{Row--Column Collapse Duality} for a pre-activation matrix $Z \in \R^{N \times K}$ with $Z_{ik} = w_k^\top x_i + b_k$. Standard diagnostics and SAE resurrection methods monitor columns ($Z_{\cdot k}$) while leaving rows ($Z_{i\cdot}$, equivalently columns of $Z^\top$) unmonitored.}
+\label{tab:duality}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lllll@{}}
+\toprule
+\textbf{Collapse Mode} & \textbf{Matrix Condition} & \textbf{Geometric Meaning} & \textbf{Gradient Consequence} & \textbf{Caught by \texttt{AuxK}?} \\
+\midrule
+\textbf{Dead Neuron} \emph{(Col.\ $k$)} & $\max_{1 \le i \le N} Z_{ik} \le 0$ & Half-space $\{x : w_k^\top x + b_k > 0\}$ misses all data & $\nabla_{w_k, b_k}\mathcal{L} = \mathbf{0}$ & \textbf{Yes} (\texttt{axis=0}) \\
+\textbf{Dead Data} \emph{(Row $i$)} & $\max_{1 \le k \le K} Z_{ik} \le 0$ & Sample $x_i \in \Pdead(W,b) = \bigcap_{k=1}^K \{x : w_k^\top x + b_k \le 0\}$ & $z(x_i)=\mathbf{0},\; \nabla_{W,b,W_{\mathrm{dec}}}\ell_i = \mathbf{0}$ & \textbf{No} (\texttt{0\%} cols dead) \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\textbf{Column collapse (Dead Neurons)} occurs when feature $k$ fails to fire across an entire window of inputs ($\max_i Z_{ik} \le 0$). Every major Sparse Autoencoder (SAE) training pipeline---\texttt{Ghost Grads}~\citep{bricken2023monosemanticity}, dead-latent neuron resampling~\citep{bricken2023monosemanticity,templeton2024scaling}, \texttt{AuxK}~\citep{gao2024scaling}, \texttt{JumpReLU}~\citep{rajamanoharan2024jumping}, and \texttt{BatchTopK}~\citep{bussmann2024batchtopk}---tracks column firing counts \texttt{(Z > 0).any(dim=0)} and intervenes whenever a column goes silent.
+
+\textbf{Row collapse (Dead Data)} is the exact transpose condition $\mathrm{DeadSample}(Z, i) \iff \mathrm{DeadNeuron}(Z^\top, i)$: all $K$ features evaluate non-positive on sample $x_i$ ($\max_k Z_{ik} \le 0$), placing $x_i$ inside the convex \textbf{Blind Polytope}
+\begin{equation}
+\label{eq:pdead}
+\Pdead(W, b) \;=\; \bigcap_{k=1}^K \big\{x \in \R^D : w_k^\top x + b_k \le 0\big\}.
+\end{equation}
+Crucially, \emph{0\% Dead Neurons does not imply 0\% Dead Data}. Whenever majority clusters keep all $K$ columns firing regularly, every column-level resurrection trigger evaluates to \texttt{False}---even if a large fraction of rare, low-norm, or minority inputs sit strictly inside $\Pdead(W, b)$, reconstruct only the static bias $\hat{x}_i = b_{\mathrm{dec}}$, and transmit \emph{exact zero gradient} to escape.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_polytope_geometry.pdf}
+\caption{\textbf{Dead Data inside a network with 0.0\% Dead Neurons.} An 8-feature 2D \texttt{ReLU} SAE trained for 5,000 Adam steps on eight outer majority clusters ($80\%$ of data, blue) and four inner clusters ($20\%$, red/green). \textbf{(a)}~Baseline Adam traps all $20\%$ inner samples inside the shaded octagonal Blind Polytope $\Pdead(W, b)$ (\texttt{0.0\%} Dead Neurons, Inner MSE $0.3097$ vs.\ Outer MSE $0.0063$). \textbf{(b)}~\texttt{+ AuxK} column resampling triggers \textbf{0 times} because outer clusters keep every column alive. \textbf{(c)}~Adding one-line \texttt{Dead-Row Hinge} snaps nearest facets inward across the trapped modes (\texttt{0.0\%} Dead Data, $248\times$ lower Inner MSE $0.0013$). \textbf{(d)}~Inner-cluster MSE trajectories across 5,000 steps alongside a row-conserving \texttt{Softmax} encoder.}
+\label{fig:fig1}
+\end{figure*}
+
+Why would an overcomplete layer with $K = 32{,}768$ active half-spaces in $D = 768$ leave any room for $\Pdead(W, b)$? Three-dimensional intuition misleads us: in $\R^3$, thirty thousand negative-bias half-spaces tile the sphere completely. In $D = 768$, Lévy measure concentration shrinks each unit feature's active spherical cap $\{x \in \Sph^{D-1} : w_k^\top x - \tau > 0\}$ exponentially as $\exp(-(D-1)\tau^2/2)$. Above the critical threshold $\tau_{\mathrm{crit}} = \sqrt{2\ln K / (D-1)} \approx 0.165$, all $32{,}768$ features can fire healthily on training modes (\texttt{0.00\%} Dead Neurons) while covering $<0.04\%$ of $\Sph^{767}$---leaving \textbf{99.96\%} of the unit sphere inside $\Pdead(W, -\tau\mathbf{1})$!
+
+\textbf{Distinctions from prior work.} First, Dead Data is \emph{not} ``Dying ReLU'' initialization collapse~\citep{lu2020dying,shin2020trainability}, which studies the probability that an entire network collapses to a constant function at initialization (rows and columns dying together); Dead Data arises inside \emph{healthy, trained} networks with $<1\%$ dead neurons. Second, a zero-output polytope $\Pdead$ is not inherently pathological: in distance-based prototype networks~\citep{oursland2024mahalanobis,oursland2024use,oursland2025learn}, enclosing a \emph{zero-error} prototype plateau inside $\Pdead$ is benign because the target is constant across $\Pdead$. Pathological Dead Data occurs whenever $\Pdead$ traps \emph{high-loss} inputs ($\ell_i \gg 0$), starving them of gradients.
+
+\textbf{Contributions.}
+\begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=2pt]
+    \item \textbf{Row--Column Duality \& Spherical-Cap Separation (Section~\ref{sec:theory}):} We formalize $\Pdead(W,b)$, prove exact transpose duality and unit-sphere independence of row vs.\ column death, and prove the high-dimensional concentration threshold above which $\Pdead$ occupies $1 - \delta$ of $\Sph^{D-1}$ at $0\%$ Dead Neurons (Theorems~\ref{thm:duality}--\ref{thm:caps}).
+    \item \textbf{Gradient Annihilation \& Two Provable Cures (Section~\ref{sec:cures}):} We prove open-ball Fr\'echet gradient annihilation for bottleneck SAEs and layer-local identity collapse for residual FFNs (Theorem~\ref{thm:blind}), unify \texttt{Softmax}/\texttt{LogSumExp} implicit-EM~\citep{oursland2025implicit,oursland2026decoderfree} and per-token \texttt{TopK} under architectural row conservation ($\Pdead = \emptyset$), and introduce \textbf{Dead-Row Hinge}---a one-line data-side rescue with exact zero gradient on alive rows and provable one-step margin gain $\Delta Z_{i,k^*} = \eta c_i (\|x_i\|_2^2 + 1) > 0$ (Theorem~\ref{thm:cures}). All theorems are machine-checked in \textbf{Lean~4} with zero \texttt{sorry}.
+    \item \textbf{SAE Tail ``Dark Matter'' \& Rare-Token Silencing (Section~\ref{sec:sae}):} Across 192 SAEs trained on GPT-2 Small~\citep{radford2019language}, resampled $L_1$-\texttt{ReLU} SAEs ($<1.3\%$ Dead Latents) silence $30.8\%$ of tokens at $8\times$ and $51.0\%$ at $32\times$, disproportionately erasing \textbf{55.0\%--78.8\%} of rarest-quartile tokens. \texttt{Dead-Row Hinge} slashes Dead Tokens up to $17.0\times$ and improves spliced GPT-2 rare-token KL by $0.67$~nats at sparser $L_0$.
+    \item \textbf{Supervised Minority Blindness \& Pretrained FFN Audits (Section~\ref{sec:supervised_opt}):} \texttt{Dead-Row Hinge} lifts $1\%$ low-illumination minority recall from $0.0\%$--$26.7\%$ (under column resampling) to $74.0\%$--$75.3\%$ across 2-layer MLPs, 3-layer MLPs, and ConvNets, while a 500k-token audit of \texttt{OPT-125M} and \texttt{OPT-350M}~\citep{zhang2022opt} reveals the transpose regime ($40.6\%$ Dead Neurons, $0.0\%$ Dead Tokens).
+\end{enumerate}
+
+\section{Geometry and Optimization Theory of Dead Data}
+\label{sec:theory}
+
+Let $X \in \R^{N \times D}$ be a batch of $N$ inputs, $W \in \R^{K \times D}$ be encoder rows $w_1, \dots, w_K \in \R^D$, and $b \in \R^K$ be biases, defining pre-activation matrix $Z_{ik} = w_k^\top x_i + b_k$.
+
+\begin{definition}[Collapse Modes and Nearest-Facet Margin]
+Column $k$ is a \emph{Dead Neuron} on $X$ if $\max_{1 \le i \le N} Z_{ik} \le 0$. Row $i$ is \emph{Dead Data} (\emph{Dead Sample}) if $\max_{1 \le k \le K} Z_{ik} \le 0$, equivalently $m(x_i; W, b) \le 0$ where
+\begin{equation}
+m(x; W, b) \;\triangleq\; \max_{1 \le k \le K} (w_k^\top x + b_k)
+\end{equation}
+is the signed algebraic margin to the boundary $\partial \Pdead(W, b)$ ($m(x) < 0$ on $\mathrm{int}(\Pdead)$).
+\end{definition}
+
+\begin{theorem}[Transpose Duality, Convexity, and Unit-Sphere Independence; Lean: \texttt{DeadPolytope.lean}]
+\label{thm:duality}
+For any $Z \in \R^{N \times K}$ and parameters $(W, b)$:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=1pt]
+    \item $\mathrm{DeadSample}(Z, i) \iff \mathrm{DeadNeuron}(Z^\top, i)$ and $x_i \in \Pdead(W, b) \iff \mathrm{DeadSample}(Z, i)$.
+    \item $\Pdead(W, b)$ is convex and closed under dual-pairing limits.
+    \item \emph{(Constructive Independence Witness)} For any $K \ge 2$, any dead-sample count $M \ge 1$, any $\tau \in (0, 1)$, any decoder $(W_{\mathrm{dec}}, b_{\mathrm{dec}})$, and any loss threshold $L_{\mathrm{target}} > 0$, there exist unit-norm weights $\|w_k\|_2 = 1$, bias $b = -\tau \mathbf{1}$, unit-norm inputs $\|x_i\|_2 = 1$ ($N = K + M$), and targets $Y$ such that \textbf{0\%} of neurons are dead ($\forall k, \max_i Z_{ik} = 1 - \tau > 0$) while $M$ rows lie strictly inside $\mathrm{int}(\Pdead(W, b))$ with reconstruction error $\|\hat{x}_j - y_j\|_2^2 > L_{\mathrm{target}}$.
+\end{enumerate}
+\end{theorem}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig2_spherical_cap_phase.pdf}
+\caption{\textbf{High-dimensional spherical-cap phase transition (Theorem~\ref{thm:caps}).} Monte Carlo evaluation on $\Sph^{D-1}$ ($N=16{,}384$ uniform test points; clustered majority training modes with Euclidean perturbation $0.50$) across $D \in \{64, 256, 768\}$ and $K \in \{1024, 8192, 32768\}$. Vertical dash-dot lines mark $\tau_{\mathrm{crit}} = \sqrt{2\ln K / (D-1)}$. At $D=768, K=32{,}768$ and $\tau=0.20$, \textbf{0.00\%} of neurons are dead (dashed) while \textbf{99.963\%} of $\Sph^{767}$ lies inside $\Pdead$ (solid; Theorem~\ref{thm:caps} lower bound $99.287\%$, dotted).}
+\label{fig:fig2}
+\end{figure*}
+
+Theorem~\ref{thm:duality}(3) shows existence; Theorem~\ref{thm:caps} shows that in high dimensions ($D \gg 1$), vast Blind Polytopes are \emph{generic} even for massively overcomplete dictionaries ($K \gg D$).
+
+\begin{theorem}[High-Dimensional Spherical-Cap Separation; Lean: \texttt{SphericalCapBound.lean}]
+\label{thm:caps}
+Let $\mu$ be a probability measure on $\Sph^{D-1}$ ($D > 1$) such that every spherical cap $C_k = \{x \in \Sph^{D-1} : w_k^\top x - \tau > 0\}$ ($\|w_k\|_2 = 1$, $\tau \in (0, 1)$) satisfies the sub-Gaussian concentration bound $\mu(C_k) \le \exp(-(D-1)\tau^2 / 2)$~\citep{vershynin2018high}. Then:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=1pt]
+    \item Every neuron fires on its anchor cluster $x_k = w_k \in C_k$ (\textbf{0\% Dead Neurons}).
+    \item $\mu\big(\Pdead(W, -\tau\mathbf{1})\big) \ge 1 - K \exp\!\big(-(D-1)\tau^2 / 2\big)$.
+    \item Consequently, for any $\delta \in (0, 1)$, whenever
+    \begin{equation}
+    \label{eq:tau_crit}
+    \tau \;>\; \sqrt{\frac{2 \ln(K / \delta)}{D - 1}},
+    \end{equation}
+    the Blind Polytope covers strictly more than $1 - \delta$ of $\Sph^{D-1}$ simultaneously with 0\% Dead Neurons.
+\end{enumerate}
+\end{theorem}
+
+Figure~\ref{fig:fig2} verifies Theorem~\ref{thm:caps} numerically. Because $\tau_{\mathrm{crit}}$ scales only \emph{logarithmically} in dictionary size ($\sqrt{\ln K}$) but \emph{inversely} with $\sqrt{D}$, scaling an SAE in $D = 768$ from $K = 1{,}024$ to $K = 32{,}768$ ($32\times$ more features!) barely shifts $\tau_{\mathrm{crit}}$ from $0.134$ to $0.165$. By $\tau = 0.20$, $99.963\%$ of $\Sph^{767}$ sits inside $\Pdead$ while $0.00\%$ of neurons are dead on clustered modes.
+
+\subsection{Exact Gradient Annihilation and Identity Collapse}
+\label{sec:cures}
+
+Once optimization pushes a sample $x_i$ into $\mathrm{int}(\Pdead)$, local first-order methods cannot recover it---even with respect to decoder parameters $W_{\mathrm{dec}}$.
+
+\begin{theorem}[Bottleneck Zero-Gradient Trap \& Residual Identity Collapse; Lean: \texttt{GradientBlindness.lean}]
+\label{thm:blind}
+Suppose $x_i \in \mathrm{int}(\Pdead(W, b))$, so $m_k \triangleq -(w_k^\top x_i + b_k) > 0$ for all $k \in \{1, \dots, K\}$. Define the positive Euclidean parameter-ball squared radius
+\begin{equation}
+r^2(x_i; W, b) \;\triangleq\; \min_{1 \le k \le K} \frac{m_k^2}{\|x_i\|_2^2 + 1} \;>\; 0.
+\end{equation}
+\begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=1pt]
+    \item \emph{(Non-Residual Bottlenecks \& SAEs)} For every perturbation $(W', b', W'_{\mathrm{dec}})$ within squared Euclidean distance $< r^2(x_i; W, b)$ of $(W, b, W_{\mathrm{dec}})$, both $\ReLU(W' x_i + b')$ and $\JumpReLU_\vartheta(W' x_i + b')$ ($\vartheta \ge \mathbf{0}$) vanish identically. Thus $\hat{x}_i = W_{\mathrm{dec}}\ReLU(W x_i + b) + b_{\mathrm{dec}} \equiv b_{\mathrm{dec}}$, and for \emph{any} loss $\ell_i$, the map $(W, b, W_{\mathrm{dec}}) \mapsto \ell_i(\hat{x}_i)$ is locally constant with \textbf{identically zero Fr\'echet derivative}:
+    \begin{equation}
+    \nabla_{W}\,\ell_i = \mathbf{0}, \qquad \nabla_{b}\,\ell_i = \mathbf{0}, \qquad \nabla_{W_{\mathrm{dec}}}\,\ell_i = \mathbf{0}.
+    \end{equation}
+    \item \emph{(Residual FFN Blocks)} For $f_\ell(x; \Phi_\ell) = x + W_2\,\ReLU(W_1 x + b_1)$ composed with any downstream network $H$, if $x_i \in \mathrm{int}(\Pdead(W_1, b_1))$, then $f_\ell(x_i; \Phi_\ell) = x_i$ (exact layer-local identity collapse) and $\nabla_{(W_1, b_1, W_2)} (H \circ f_\ell)(x_i) = \mathbf{0}$.
+\end{enumerate}
+\end{theorem}
+
+Notice the proof technique in \texttt{GradientBlindness.lean}: completing the square on $(\Delta w_{kd} - t x_{id})^2 \ge 0$ and $(\Delta b_k - t)^2 \ge 0$ at $t = m_k / (\|x_i\|_2^2 + 1)$ yields $x_i \in \mathrm{int}(\Pdead(W', b'))$ across the entire open ball of radius $r(x_i; W, b) > 0$, establishing local constancy without requiring smoothness of $\ell_i$ or $H$.
+
+\subsection{Two Provable Cures: Row Conservation vs.\ Dead-Row Hinge}
+
+How can a thresholded layer prevent or escape $\Pdead$? Either architecturally---by coupling coordinates within each row so they cannot all vanish---or via a data-side auxiliary pull analogous to \texttt{Ghost Grads}~\citep{bricken2023monosemanticity} on $Z^\top$.
+
+\begin{definition}[Dead-Row Hinge / Data-Side Ghost Grads]
+\label{def:hinge}
+Given pre-activations $Z \in \R^{B \times K}$, firing threshold $\vartheta$ ($0$ for \texttt{ReLU}), per-sample task losses $\ell \in \R_{\ge 0}^B$, and margin $\epsilon > 0$, define normalized detached weights $c_i = \stopgrad(\ell_i) / (\frac{1}{B}\sum_j \stopgrad(\ell_j) + 10^{-8})$ and
+\begin{equation}
+\label{eq:hinge}
+\begin{aligned}
+\mathcal{L}_{\mathrm{rescue}}(Z, \ell) \;=\; \frac{1}{B}\sum_{i=1}^B \,&\mathbf{1}\!\Big[\max_{1 \le k \le K} (Z_{ik} - \vartheta_k) \le 0\Big] \\[-2pt]
+&\cdot c_i \Big(\epsilon - \max_{1 \le k \le K}(Z_{ik} - \vartheta_k)\Big).
+\end{aligned}
+\end{equation}
+\end{definition}
+
+\begin{theorem}[Architectural Row Conservation \& Dead-Row Hinge Facet Pull; Lean: \texttt{RowCures.lean}]
+\label{thm:cures}
+Let $K \ge 1$.
+\begin{enumerate}[leftmargin=1.4em,itemsep=1pt,topsep=1pt]
+    \item \emph{(Row Conservation)} \texttt{Softmax} / \texttt{LogSumExp} implicit-EM responsibilities $r_{ik} = \exp(\beta Z_{ik}) / \sum_{j=1}^K \exp(\beta Z_{ij})$ satisfy $r_{ik} > 0$ and $\sum_{k=1}^K r_{ik} = 1$ for every $x_i \in \R^D$. Likewise, per-row \texttt{TopK} ($k \ge 1$, without post-threshold zeroing) activates a non-empty support containing $k^* = \arg\max_k Z_{ik}$ on every row, whereas \texttt{BatchTopK} with batch threshold $\tau_{\mathrm{batch}} \ge \max_k Z_{ik}$ outputs the exact zero vector on row $i$.
+    \item \emph{(Exact Zero Interference on Alive Rows)} For any sample $x_i$ with $\max_k Z_{ik} > 0$, the single-sample rescue term in~\eqref{eq:hinge} vanishes identically on an open Euclidean parameter ball of squared radius $(\max_k Z_{ik})^2 / (\|x_i\|_2^2 + 1) > 0$, imparting \textbf{exact zero value and zero Fr\'echet derivative} (zero activation shrinkage bias).
+    \item \emph{(One-Step Nearest-Facet Pull)} For an interior dead sample $x_i$ with unique nearest facet $k^* = \arg\max_k (w_k^\top x_i + b_k) < 0$ and loss weight $c_i > 0$, one gradient descent step of learning rate $\eta > 0$ on $c_i(\epsilon - Z_{i,k^*})$ leaves all non-winning facets $k \ne k^*$ completely unperturbed ($Z_{i,k}^{(t+1)} = Z_{i,k}^{(t)}$) and strictly pulls facet $k^*$ toward $x_i$:
+    \begin{equation}
+    \label{eq:margin_gain}
+    Z_{i,k^*}^{(t+1)} - Z_{i,k^*}^{(t)} \;=\; \eta\, c_i \big(\|x_i\|_2^2 + 1\big) \;>\; 0.
+    \end{equation}
+\end{enumerate}
+\end{theorem}
+
+\textbf{Why loss weighting $\stopgrad(\ell_i)$ matters.} As established in distance-metric prototype models~\citep{oursland2024use,oursland2025learn}, an interior zero plateau $\Pdead$ is \emph{benign} whenever $x_i \in \Pdead$ already achieves near-zero task error ($\ell_i \approx 0$). Weighting~\eqref{eq:hinge} by $\stopgrad(\ell_i)$ leaves zero-error plateaus untouched while directing rescue force proportionally to stranded task error, using \emph{zero extra matrix multiplications} (reusing $Z$ in $O(BK)$ time).
+
+\section{Dead Data in Sparse Autoencoders}
+\label{sec:sae}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_sae_dark_matter.pdf}
+\caption{\textbf{Dead Tokens and Tail ``Dark Matter'' on GPT-2 Small Layer~6} (192 trained SAEs across $K \in \{6144, 24576\}$, 3 seeds/point). \textbf{(a)}~Despite Bricken residual neuron resampling keeping Dead Latents at $0.18\%$--$1.29\%$ ($8\times$), $L_1$-\texttt{ReLU} SAEs silence up to $30.8\%$ of tokens at $8\times$ and $51.0\%$ at $32\times$; one-line \texttt{Dead-Row Hinge} cuts Dead Tokens by $4.8\times$--$17.0\times$. \textbf{(b,~c)}~\texttt{Dead-Row Hinge} shifts the entire P99 tail-FVU and rarest-5\% downstream spliced GPT-2 KL Pareto frontier downward. \textbf{(d)}~Corpus unigram rarity breakdown at $\lambda = 0.64$: Dead Data selectively silences rare tokens ($55.0\%$ at $8\times$, $78.8\%$ at $32\times$ in rarest quartile Q4), which \texttt{Dead-Row Hinge} reduces to $6.8\%$ and $6.0\%$.}
+\label{fig:fig3}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{\textbf{GPT-2 Small Layer-6 SAE Audit on WikiText-103} (3-seed mean $\pm$ std; $16{,}256$ content eval tokens, excluding position-0 attention sinks). All thresholded baselines include Bricken dead-column residual resampling. \textbf{Bold} highlights row-rescue improvements at matched $\lambda$.}
+\label{tab:sae}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccc@{}}
+\toprule
+\textbf{Dict.\ $K$} & \textbf{Method ($\lambda / k$)} & \textbf{Mean $L_0$} & \textbf{Dead Lat.\ \%} & \textbf{Dead Tok.\ \%} & \textbf{Rare-Q4 Dead \%} & \textbf{FVU (Mean / P99)} & \textbf{KL (All / Rare 5\%)} & \textbf{CE Rec.\ \%} \\
+\midrule
+$6{,}144$ & $L_1$-\texttt{ReLU} ($\lambda=0.64$) & $10.8 \pm 0.3$ & $1.29 \pm 0.43$ & $30.83 \pm 3.67$ & $55.00$ & $0.889$ / $1.725$ & $3.876$ / $5.147$ & $14.3$ \\
+($8\times$) & \textbf{+ Dead-Row Hinge} ($\lambda=0.64$) & $\mathbf{10.0 \pm 0.6}$ & $3.31 \pm 0.67$ & $\mathbf{6.40 \pm 0.73}$ & $\mathbf{6.82}$ & $\mathbf{0.870}$ / $\mathbf{1.669}$ & $\mathbf{3.796}$ / $\mathbf{5.092}$ & $\mathbf{16.3}$ \\
+\cmidrule(lr){2-9}
+$6{,}144$ & $L_1$-\texttt{ReLU} ($\lambda=0.46$) & $13.6 \pm 1.0$ & $1.07 \pm 1.02$ & $5.09 \pm 1.76$ & $7.78$ & $0.800$ / $1.552$ & $3.380$ / $4.543$ & $26.2$ \\
+($8\times$) & \textbf{+ Dead-Row Hinge} ($\lambda=0.46$) & $\mathbf{10.0 \pm 0.5}$ & $7.51 \pm 3.91$ & $\mathbf{0.30 \pm 0.09}$ & $\mathbf{0.42}$ & $\mathbf{0.727}$ / $\mathbf{1.439}$ & $\mathbf{2.901}$ / $\mathbf{3.869}$ & $\mathbf{37.2}$ \\
+\cmidrule(lr){2-9}
+$6{,}144$ & $L_1$-\texttt{ReLU} ($\lambda=0.25$) & $22.0 \pm 3.2$ & $1.19 \pm 0.35$ & $0.004 \pm 0.003$ & $0.008$ & $0.656$ / $1.359$ & $2.508$ / $3.394$ & $46.1$ \\
+($8\times$) & \textbf{+ Dead-Row Hinge} ($\lambda=0.25$) & $\mathbf{14.0 \pm 0.1}$ & $30.08 \pm 1.88$ & $\mathbf{0.00 \pm 0.00}$ & $\mathbf{0.00}$ & $\mathbf{0.522}$ / $\mathbf{1.150}$ & $\mathbf{1.749}$ / $\mathbf{2.610}$ & $\mathbf{63.0}$ \\
+\cmidrule(lr){2-9}
+$6{,}144$ & \texttt{JumpReLU} ($k_{\mathrm{tgt}}=16$) & $8.9 \pm 0.2$ & $57.86 \pm 7.88$ & $0.00 \pm 0.00$ & $0.00$ & $0.329$ / $0.797$ & $0.741$ / $1.249$ & $85.8$ \\
+($8\times$) & \texttt{BatchTopK} ($k=16$) & $15.9 \pm 0.0$ & $30.49 \pm 0.50$ & $0.00 \pm 0.00$ & $0.00$ & $0.236$ / $0.577$ & $0.366$ / $0.642$ & $93.8$ \\
+($8\times$) & \texttt{Per-Token TopK} ($k=16$) & $16.0 \pm 0.0$ & $31.29 \pm 0.24$ & $\mathbf{0.00 \pm 0.00}$ & $\mathbf{0.00}$ & $0.240$ / $0.672$ & $0.388$ / $0.802$ & $93.4$ \\
+($8\times$) & \texttt{Softmax-LSE} ($k=16$) & $16.0 \pm 0.0$ & $32.85 \pm 0.57$ & $\mathbf{0.00 \pm 0.00}$ & $\mathbf{0.00}$ & $0.351$ / $0.962$ & $1.024$ / $1.802$ & $79.3$ \\
+\midrule
+$24{,}576$ & $L_1$-\texttt{ReLU} ($\lambda=0.64$) & $25.5 \pm 0.8$ & $14.95 \pm 2.78$ & $51.05 \pm 1.37$ & $78.81$ & $0.966$ / $2.486$ & $4.077$ / $5.578$ & $9.2$ \\
+($32\times$) & \textbf{+ Dead-Row Hinge} ($\lambda=0.64$) & $\mathbf{23.7 \pm 1.0}$ & $16.98 \pm 3.58$ & $\mathbf{9.97 \pm 1.39}$ & $\mathbf{6.02}$ & $\mathbf{0.956}$ / $\mathbf{2.373}$ & $\mathbf{4.048}$ / $\mathbf{5.420}$ & $\mathbf{9.8}$ \\
+\cmidrule(lr){2-9}
+$24{,}576$ & $L_1$-\texttt{ReLU} ($\lambda=0.46$) & $24.2 \pm 1.1$ & $11.70 \pm 2.42$ & $17.31 \pm 5.70$ & $10.92$ & $0.906$ / $2.220$ & $3.714$ / $4.777$ & $17.4$ \\
+($32\times$) & \textbf{+ Dead-Row Hinge} ($\lambda=0.46$) & $\mathbf{19.4 \pm 1.6}$ & $18.21 \pm 4.07$ & $\mathbf{3.40 \pm 0.61}$ & $\mathbf{1.28}$ & $\mathbf{0.873}$ / $\mathbf{1.990}$ & $\mathbf{3.560}$ / $\mathbf{4.551}$ & $\mathbf{21.5}$ \\
+($32\times$) & \texttt{Per-Token TopK} ($k=16$) & $16.0 \pm 0.0$ & $69.65 \pm 0.10$ & $\mathbf{0.00 \pm 0.00}$ & $\mathbf{0.00}$ & $0.224$ / $0.650$ & $0.361$ / $0.771$ & $94.1$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+We next test whether Dead Data arises on real language model representations and accounts for irreducible SAE tail reconstruction error (``dark matter''~\citep{engels2024saeerror}).
+
+\textbf{Experimental protocol.} We extract $1{,}048{,}576$ training and $16{,}256$ validation residual-stream token activations from GPT-2 Small~\citep{radford2019language} post-block~6 ($D = 768$) on WikiText-103. Consistent with prior observations of massive position-0 attention-sink norms~\citep{xiao2024efficient,sun2024massive}---which we measure at $\|h_{\mathrm{pos}=0}\|_2 = 3{,}060.8$ versus $87.8$ on content positions $\mathrm{pos} \ge 1$ ($1{,}216\times$ larger squared norm)---we train, standardize, and evaluate strictly on content tokens ($\mathrm{pos} \ge 1$). To avoid oracle per-token norm leakage during causal splicing, activations are mean-centered and normalized by a single dataset scalar $\mathrm{RMS} = \sqrt{\mathbb{E}[\|h - \mu\|_2^2]} = 64.5$, preserving natural token norm variation ($\|x_i\|_2 \in [0.69, 1.34]$ from P0.5 to P99) and splicing cleanly back into GPT-2 layer~7 via $\hat{h}_i = \mu + \mathrm{RMS}\cdot \hat{x}_i$. We train 192 SAEs spanning $K \in \{6{,}144\ (8\times),\ 24{,}576\ (32\times)\}$, four sparsity targets ($L_0 \in \{8, 16, 32, 64\}$), eight methods ($L_1$-\texttt{ReLU}, \texttt{JumpReLU}, \texttt{BatchTopK} with and without \texttt{Dead-Row Hinge}, plus row-conserving \texttt{Per-Token TopK} and \texttt{Softmax-LSE}), and 3 seeds per configuration, with Bricken et al.~\citep{bricken2023monosemanticity} residual dead-column resampling (including Adam state reset) over a $10{,}000$-token rolling window.
+
+\textbf{Finding 1: Healthy $<1.3\%$ Dead-Latent $L_1$ SAEs silence $5\%$--$51\%$ of tokens---$10^5\times$ above Poisson.}
+Table~\ref{tab:sae} and Figure~\ref{fig:fig3} confirm our central prediction. At $8\times$ expansion ($K=6{,}144$), column resampling holds Dead Latents to $1.07\%$--$1.29\%$, so standard column monitors report a nearly $99\%$-alive dictionary. Yet at $\lambda=0.46$ ($\mathbb{E}[L_0] = 13.6$), \textbf{5.09\%} of all tokens are completely dead ($L_0(x_i) = 0$)---over \emph{four orders of magnitude} above the isotropic Poisson prediction $e^{-13.6} = 1.2 \times 10^{-6}$---and at $\lambda=0.64$ ($\mathbb{E}[L_0] = 10.8$), \textbf{30.83\%} of tokens die (carrying $39.25\%$ of total MSE). Scaling to $32\times$ ($K=24{,}576$) \emph{worsens} row collapse: $51.05\%$ of tokens die at $\lambda=0.64$ ($59.07\%$ of total MSE) because heavy-tailed frequent clusters fire $50$--$180$ correlated features simultaneously, forcing $L_1$ optimization to drive biases deeply negative across the dictionary.
+
+\textbf{Finding 2: Dead Data selectively erases rare tokens.}
+Partitioning evaluation tokens into quartiles by WikiText-103 corpus unigram frequency (Q1 most frequent to Q4 rarest $25\%$; Figure~\ref{fig:fig3}d) reveals a dramatic monotonic bias against rare tokens. At $8\times$ ($\lambda=0.64$), Dead Token rates climb nearly $5\times$ from $11.30\%$ on common Q1 tokens to \textbf{55.00\%} on rarest Q4 tokens (and at $\lambda=0.46$, $7.3\times$ from $1.06\%$ to $7.78\%$). At $32\times$ ($\lambda=0.64$), \textbf{78.81\%} of rarest-quartile tokens output the exact zero vector $\mathbf{0}$, collapsing to static bias $b_{\mathrm{dec}}$.
+
+\textbf{Finding 3: One-line \texttt{Dead-Row Hinge} moves the Pareto curve at sparser $L_0$.}
+Adding \texttt{dead\_row\_hinge\_loss} at identical $\lambda=0.46$ ($8\times$) slashes Dead Tokens \textbf{17.0$\times$} ($5.09\% \to 0.30\%$; Rare-Q4 $7.78\% \to 0.42\%$) while converging to a $27\%$ \emph{sparser} representation ($L_0 = 10.0$ vs.\ $13.6$), reducing Mean FVU ($0.800 \to 0.727$), P99 Tail FVU ($1.552 \to 1.439$), overall spliced GPT-2 KL ($3.380 \to 2.901$~nats), and Rarest-5\% Token KL by \textbf{0.67~nats} ($4.543 \to 3.869$), lifting CE Loss Recovered by $+11.0$~percentage points ($26.2\% \to 37.2\%$). At $32\times$ ($\lambda=0.64$), \texttt{Dead-Row Hinge} cuts Rare-Q4 Dead Tokens \textbf{13.1$\times$} ($78.81\% \to 6.02\%$).
+
+\textbf{Finding 4: Why \texttt{TopK}, \texttt{BatchTopK}, and \texttt{JumpReLU} outperform $L_1$-\texttt{ReLU} at low $L_0$.}
+Consistent with Theorem~\ref{thm:cures}(1), \texttt{Per-Token TopK} and \texttt{Softmax-LSE} exhibit \textbf{0.00\%} Dead Tokens across every configuration. Notably, on natural GPT-2 content norms ($\|x_i\|_2 \ge 0.69$), \texttt{BatchTopK} and \texttt{JumpReLU} also maintain $0.00\%$ Dead Tokens down to $L_0 \in [6, 8]$ (activating \texttt{Dead-Row Hinge} exact non-interference, Theorem~\ref{thm:cures}(2), so \texttt{BatchTopK} and \texttt{BatchTopK + Hinge} match within $\pm 0.001$ FVU!). Because \texttt{JumpReLU} routes its $L_0$ STE penalty through $\theta_k$ rather than shrinking $Z_{ik}$~\citep{rajamanoharan2024jumping} and \texttt{BatchTopK} uses $L_1 = 0$, neither drives $100\%$ of encoder biases aggressively negative---demonstrating mechanistically that \emph{$L_1$ activation shrinkage is the primary culprit inflating $\Pdead$ in standard SAEs}.
+
+\section{Supervised Minority Blindness \& Pretrained FFN Audits}
+\label{sec:supervised_opt}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig4_minority_subpopulation.pdf}
+\caption{\textbf{Supervised Minority-Subpopulation Blindness on Fashion-MNIST} (5 seeds, 12 epochs). A $1\%$ low-illumination sensor subpopulation ($0.08\times$ contrast across classes 7--9) coexists with $99\%$ normal-exposure images. \textbf{(a)}~Even when column resampling keeps $85\%$--$97\%$ of neurons alive on MLPs, minority recall freezes at $0.0\%$--$26.7\%$; \texttt{Dead-Row Hinge} and \texttt{Per-Row TopK} recover $65.9\%$--$75.5\%$ recall across all three architectures. \textbf{(b,~c)}~3-layer MLP recall and $\Pdead$ trapping trajectories.}
+\label{fig:fig4}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{\textbf{Fashion-MNIST 1\% Minority Subpopulation} (5-seed mean $\pm$ std). Maj.\ = normal-exposure test accuracy; Min.\ Rec.\ = $1\%$ faint-submode recall; Min.\ Dead = \% of minority samples trapped in $\Pdead$.}
+\label{tab:exp3}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}llcccc@{}}
+\toprule
+\textbf{Arch.} & \textbf{Method} & \textbf{Maj.\ \%} & \textbf{Min.\ Rec.\ \%} & \textbf{Dead Col.\ \%} & \textbf{Min.\ Dead \%} \\
+\midrule
+2-Layer & Baseline CE & $84.3$ & $20.0 \pm 16.3$ & $53.8$ & $100.0$ \\
+MLP & + Col.\ Resample & $84.7$ & $26.7 \pm 13.3$ & $\mathbf{3.1}$ & $100.0$ \\
+ & \textbf{+ Dead-Row Hinge} & $84.5$ & $\mathbf{74.0 \pm 10.3}$ & $7.5$ & $\mathbf{1.0}$ \\
+ & Per-Row \texttt{TopK} & $\mathbf{86.3}$ & $65.9 \pm 3.5$ & $15.6$ & $\mathbf{0.0}$ \\
+\midrule
+3-Layer & Baseline CE & $66.5$ & $6.7 \pm 13.3$ & $82.5$ & $93.6$ \\
+MLP & + Col.\ Resample & $86.8$ & $0.0 \pm 0.0$ & $15.0$ & $99.9$ \\
+ & \textbf{+ Dead-Row Hinge} & $\mathbf{87.8}$ & $74.4 \pm 22.4$ & $\mathbf{13.8}$ & $\mathbf{0.6}$ \\
+ & Per-Row \texttt{TopK} & $86.7$ & $\mathbf{75.5 \pm 11.1}$ & $33.1$ & $\mathbf{0.0}$ \\
+\midrule
+\texttt{ReLU} & Baseline CE & $35.8$ & $6.7 \pm 13.3$ & $95.6$ & $100.0$ \\
+ConvNet & + Col.\ Resample & $72.0$ & $6.7 \pm 13.3$ & $36.3$ & $99.8$ \\
+ & \textbf{+ Dead-Row Hinge} & $\mathbf{88.5}$ & $\mathbf{75.3 \pm 10.2}$ & $\mathbf{30.0}$ & $\mathbf{0.3}$ \\
+ & Per-Row \texttt{TopK} & $81.7$ & $71.0 \pm 7.8$ & $51.9$ & $\mathbf{0.0}$ \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\textbf{Supervised minority blindness (Experiment~3).} Dead Data is not limited to autoencoders. We train 2-layer MLPs ($784 \to 32 \to 10$), 3-layer MLPs ($784 \to 128 \to 32 \to 10$), and non-residual \texttt{ReLU} ConvNets on Fashion-MNIST where $1\%$ of training examples ($600$ images across classes 7--9) come from a faint low-illumination sensor mode ($0.08\times$ contrast) while $99\%$ have standard contrast, under sparse bottleneck regularization (Table~\ref{tab:exp3}, Figure~\ref{fig:fig4}). Even when dead-column resampling revives $96.9\%$ of neurons in the 2-layer MLP ($3.1\%$ Dead Columns, $84.7\%$ majority accuracy) and $85.0\%$ in the 3-layer MLP ($86.8\%$ majority accuracy), \textbf{100.0\% and 99.9\%} of the $1\%$ faint minority test set remain trapped inside $\Pdead$ ($26.7\%$ and \textbf{0.0\%} recall). Because trapped rows output $z = \mathbf{0}$, readout bias $b_{\mathrm{head}}$ predicts majority classes 0--6 while transmitting exact zero gradient to the bottleneck. Adding one-line \texttt{Dead-Row Hinge} drains $\Pdead$ below $1.0\%$ across all three architectures and raises minority recall to \textbf{74.0\%}, \textbf{74.4\%}, and \textbf{75.3\%} without degrading majority accuracy ($84.5\%$, $87.8\%$, $88.5\%$).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig5_opt_ffn_audit.pdf}
+\caption{\textbf{500k-Token Pretrained \texttt{ReLU} FFN Audit on \texttt{facebook/opt-125m} and \texttt{facebook/opt-350m}.} \textbf{(a)}~Unregularized \texttt{OPT-125M} exhibits the exact transpose collapse regime: up to \textbf{40.62\% Dead Neurons} in Layer~3 ($1{,}248 / 3{,}072$ columns never fire across $500{,}224$ WikiText-103 tokens) alongside \textbf{0.00\% Dead Tokens}, protected by $2.1\%$--$8.1\%$ positive \texttt{fc1} biases ($b_{1,k} > 0$, green dotted). \textbf{(b,~c)}~\texttt{OPT-350M} maintains $<0.08\%$ Dead Neurons and climbs from $2.1\%$ positive biases at Layer~0 ($\min_i L_0(x_i) = 5 / 4{,}096$) to $51.3\%$ at Layer~23.}
+\label{fig:fig5}
+\end{figure*}
+
+\textbf{Pretrained Transformer FFN audit (Experiment~4).} Finally, we audit off-the-shelf \texttt{facebook/opt-125m} ($12$ layers, $K=3{,}072$) and \texttt{facebook/opt-350m} ($24$ layers, $K=4{,}096$), which use genuine \texttt{ReLU} residual FFN blocks $y = x + W_2\,\ReLU(W_1\,\mathrm{LN}(x) + b_1)$~\citep{zhang2022opt}, across $500{,}224$ WikiText-103 tokens (Figure~\ref{fig:fig5}). Strikingly, pretrained \texttt{OPT} occupies the \emph{exact matrix-transpose collapse corner} from resampled SAEs: \texttt{OPT-125M} suffers massive \textbf{Column Collapse} in early layers---peaking at \textbf{40.62\% Dead Neurons} ($1{,}248 / 3{,}072$) and $1.22\%$ mean active density ($\mathrm{Mean}\,L_0 = 37.4$, $\min_i L_0(x_i) = 11$) in Layer~3 ($16.86\%$ in Layer~2, $9.73\%$ in Layer~1)---while exhibiting \textbf{0.00\% Dead Tokens} across all $500{,}224$ tokens in both models (\texttt{OPT-350M} Layer~0 reaches a hairline $\min_i L_0(x_i) = 5 / 4{,}096 = 0.12\%$). Inspecting \texttt{fc1.bias} reveals the geometric reason predicted by Theorem~\ref{thm:caps}: lacking $L_1$ sparsity pressure, every \texttt{OPT} layer retains $2.1\%$--$51.3\%$ \emph{strictly positive} biases ($b_{1,k} > 0$), covering the origin of $\mathrm{LN}(x)$ so $\Pdead = \emptyset$. Thus unregularized FFNs without column rescue suffer pure Column Collapse, whereas $L_1$-sparse layers with column rescue push $100\%$ of biases negative and swing straight into pure Row Collapse.
+
+\section{Related Work and Discussion}
+
+\textbf{Dying ReLU vs.\ polyhedral geometry.} Classical Dying ReLU analyses~\citep{lu2020dying,shin2020trainability} bound whole-network collapse at random initialization ($f(x) \equiv \text{const}$), and linear-region theory counts active hyperplane arrangements~\citep{montufar2014number}. Our work isolates the single-cell Blind Polytope $\Pdead(W, b)$ inside \emph{healthy, trained} layers where $99\%$ of columns fire. In distance-based prototype networks~\citep{oursland2024mahalanobis,oursland2024use,oursland2025learn}, zero-activation cells enclose low-error prototype interiors; our loss-weighted \texttt{Dead-Row Hinge} preserves such benign plateaus while rescuing high-error traps, complementing worst-group robustness methods~\citep{sagawa2020distributionally} without requiring group labels.
+
+\textbf{SAE feature resurrection and implicit EM.} Existing SAE fixes---\texttt{Ghost Grads} and neuron resampling~\citep{bricken2023monosemanticity,cunningham2023sparse,templeton2024scaling}, \texttt{AuxK}~\citep{gao2024scaling}, \texttt{JumpReLU}~\citep{rajamanoharan2024jumping}, and \texttt{BatchTopK}~\citep{bussmann2024batchtopk}---operate exclusively on inactive columns and cannot detect Dead Data when majority clusters keep columns alive. Conversely, \texttt{LogSumExp}/\texttt{Softmax} implicit-EM layers~\citep{oursland2025implicit} and Decoder-Free SAEs~\citep{oursland2026decoderfree} enforce $\sum_{k=1}^K r_{ik} = 1$, eliminating row collapse from first principles alongside per-token \texttt{TopK}~\citep{gao2024scaling}.
+
+\textbf{Conclusion.} Monitoring only columns of $Z$ leaves half of thresholded collapse invisible. Checking \texttt{(Z.max(dim=-1).values <= 0)} takes one line of code; whenever $\Pdead$ traps high-loss tail or minority data, either switching to a row-conserving architecture or adding one-line \texttt{dead\_row\_hinge\_loss} restores gradient flow immediately with zero extra matrix multiplications.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\clearpage
+\appendix
+\section{Lean 4 Formalization Artifact Summary}
+\label{app:lean}
+
+All mathematical claims in Section~\ref{sec:theory} (Theorems~\ref{thm:duality}--\ref{thm:cures}) are machine-checked in \textbf{Lean~4}~\citep{moura2021lean} (\texttt{leanprover/lean4:v4.36.0}) inside \texttt{lean/DeadData/} using a self-contained ordered-field, vector, probability-measure, and metric-ball Fr\'echet derivative foundation (\texttt{DeadData/Basic.lean}) that compiles cleanly via \texttt{lake build} in $<6$~seconds with \textbf{zero \texttt{sorry}} and \textbf{zero external \texttt{axiom} declarations}. Table~\ref{tab:lean_map} maps each paper theorem to its exact Lean~4 declaration.
+
+\begin{table}[h]
+\centering
+\caption{Correspondence between paper theorems and verified Lean~4 declarations in \texttt{lean/DeadData/}.}
+\label{tab:lean_map}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Paper Result} & \textbf{Lean~4 Module} & \textbf{Verified Theorem Identifier} \\
+\midrule
+Thm.~\ref{thm:duality}(1) Duality & \texttt{DeadPolytope.lean} & \texttt{deadSample\_iff\_deadNeuron\_transpose} \\
+Thm.~\ref{thm:duality}(2) Convex & \texttt{DeadPolytope.lean} & \texttt{convex\_deadPolytope} \\
+Thm.~\ref{thm:duality}(2) Closed & \texttt{DeadPolytope.lean} & \texttt{isClosed\_deadPolytope} \\
+Thm.~\ref{thm:duality}(3) Witness & \texttt{DeadPolytope.lean} & \texttt{constructive\_independence\_witness} \\
+Thm.~\ref{thm:caps}(1--2) Union Cap & \texttt{SphericalCapBound.lean} & \texttt{mu\_deadPolytope\_ge\_one\_sub} \\
+Thm.~\ref{thm:caps}(3) Threshold & \texttt{SphericalCapBound.lean} & \texttt{spherical\_cap\_threshold\_separation} \\
+Thm.~\ref{thm:blind}(1) Bottleneck/SAE & \texttt{GradientBlindness.lean} & \texttt{bottleneck\_and\_sae\_zero\_gradient\_trap} \\
+Thm.~\ref{thm:blind}(2) Residual FFN & \texttt{GradientBlindness.lean} & \texttt{residual\_block\_layer\_local\_blindness} \\
+Thm.~\ref{thm:cures}(1) Softmax Row & \texttt{RowCures.lean} & \texttt{softmax\_row\_conservation} \\
+Thm.~\ref{thm:cures}(1) TopK vs.\ Batch & \texttt{RowCures.lean} & \texttt{perRowTopK\_vs\_batchTopK} \\
+Thm.~\ref{thm:cures}(2) Alive Zero-Grad & \texttt{RowCures.lean} & \texttt{deadRowHinge\_alive\_zero\_and\_zero\_grad} \\
+Thm.~\ref{thm:cures}(3) 1-Step Pull & \texttt{RowCures.lean} & \texttt{deadRowHinge\_one\_step\_facet\_pull} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Drop-In Reference Implementation and Reproducibility}
+\label{app:code}
+
+The \texttt{dead\_data} PyTorch package (\texttt{src/dead\_data/}) requires only \texttt{torch} and exposes two drop-in entry points:
+\begin{itemize}[leftmargin=1.4em,itemsep=2pt]
+    \item \texttt{audit\_dead\_data(Z, per\_sample\_loss=None, threshold=0.0)}: Computes batch-level \texttt{dead\_neuron\_frac}, \texttt{dead\_data\_frac}, signed \texttt{nearest\_facet\_margin}, \texttt{dead\_loss\_share}, and \texttt{dead\_vs\_alive\_mse\_ratio} (paired with \texttt{RollingActivationTracker} for streaming $10{,}000$-token windowed audits).
+    \item \texttt{dead\_row\_hinge\_loss(Z, per\_sample\_loss, eps=1e-3, normalize\_loss=True, threshold=0.0)}: Implements Definition~\ref{def:hinge} in six lines of PyTorch:
+{\footnotesize
+\begin{verbatim}
+max_z = (Z - threshold).max(dim=-1).values
+dead = (max_z <= 0.0).to(Z.dtype)
+w = per_sample_loss.detach()
+w = w / (w.mean() + 1e-8)
+gap = eps - max_z
+loss_rescue = (dead * w * gap).mean()
+\end{verbatim}
+}
+\end{itemize}
+
+{\sloppy
+All \texttt{float64} autograd invariants---exact \texttt{0.0} encoder/decoder gradients inside $\mathrm{int}(\Pdead)$ for \texttt{ReLU}, \texttt{JumpReLU}, and residual FFN blocks, exact \texttt{0.0} gradient perturbation on alive rows, and machine-precision ($<10^{-12}$) verification of the one-step margin formula $\Delta Z_{i,k^*} = \eta c_i (\|x_i\|_2^2 + 1)/B$---are tested in \texttt{tests/test\_contracts.py}. All four single-GPU experimental scripts (\texttt{exp1} through \texttt{exp4} under \texttt{experiments/}) execute on a single NVIDIA RTX 3080~Ti (12~GB VRAM) and serialize complete multi-seed metrics to \texttt{results/*.json}.\par
+}
+
+\end{document}

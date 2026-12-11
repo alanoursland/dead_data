@@ -1,0 +1,6 @@
+name = "dead_data"
+version = "0.1.0"
+defaultTargets = ["DeadData"]
+
+[[lean_lib]]
+name = "DeadData"
